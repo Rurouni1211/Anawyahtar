@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Jarvis 3D Head</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0b0f14; color:#e7eef7; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    .wrap { display:grid; grid-template-columns: 1.2fr 0.8fr; height:100%; }
+    #view { position:relative; overflow:hidden; }
+    #ui { padding:16px; border-left:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.02); }
+    button { padding:10px 14px; border-radius:12px; border:1px solid rgba(255,255,255,0.12); background:rgba(255,255,255,0.06); color:#fff; cursor:pointer; }
+    button:hover { background:rgba(255,255,255,0.10); }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .status { opacity:0.9; margin-top:10px; }
+    .box { margin-top:14px; padding:12px; border-radius:14px; border:1px solid rgba(255,255,255,0.10); background:rgba(0,0,0,0.25); min-height:120px; white-space:pre-wrap; }
+    .label { font-size:12px; opacity:0.7; margin-bottom:8px; }
+    .hint { font-size:12px; opacity:0.6; margin-top:10px; line-height:1.45; }
+    canvas { display:block; }
+
+    /* =========================
+       DEBUG PANEL (NEW)
+       ========================= */
+    #debugPanel {
+      position:absolute;
+      top:10px;
+      left:10px;
+      width:280px;
+      background:rgba(0,0,0,0.70);
+      border:1px solid rgba(255,255,255,0.18);
+      border-radius:12px;
+      padding:12px;
+      z-index: 9999;
+      user-select:none;
+      display:none; /* hidden by default */
+    }
+    #debugPanel .title {
+      display:flex;
+      justify-content:space-between;
+      align-items:center;
+      font-weight:600;
+      margin-bottom:10px;
+      font-size:13px;
+    }
+    #debugPanel .row2 {
+      margin:10px 0;
+      font-size:12px;
+    }
+    #debugPanel label {
+      display:flex;
+      justify-content:space-between;
+      opacity:0.9;
+      margin-bottom:4px;
+    }
+    #debugPanel input[type="range"]{
+      width:100%;
+    }
+    #debugPanel .mini {
+      opacity:0.75;
+      font-size:11px;
+      line-height:1.35;
+      margin-top:8px;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div id="view">
+    <!-- DEBUG PANEL INSIDE VIEW -->
+    <div id="debugPanel">
+      <div class="title">
+        <span>DEBUG CONTROLS</span>
+        <button id="btnDebugHide" style="padding:6px 10px;border-radius:10px;">Hide</button>
+      </div>
+
+      <div class="row2">
+        <label>X <span id="vx">0</span></label>
+        <input id="dx" type="range" min="-20" max="20" step="0.1" value="0">
+      </div>
+
+      <div class="row2">
+        <label>Y <span id="vy">0</span></label>
+        <input id="dy" type="range" min="-20" max="20" step="0.1" value="0">
+      </div>
+
+      <div class="row2">
+        <label>Z <span id="vz">0</span></label>
+        <input id="dz" type="range" min="-50" max="50" step="0.1" value="0">
+      </div>
+
+      <div class="row2">
+        <label>Scale <span id="vs">1</span></label>
+        <input id="ds" type="range" min="0.01" max="10" step="0.01" value="1">
+      </div>
+
+      <div class="row2">
+        <label>Rot Y <span id="vr">0</span></label>
+        <input id="dr" type="range" min="-3.14" max="3.14" step="0.01" value="0">
+      </div>
+
+      <div class="row">
+        <button id="btnDebugCenter" style="padding:8px 10px;border-radius:10px;">Center</button>
+        <button id="btnDebugReset" style="padding:8px 10px;border-radius:10px;">Reset</button>
+      </div>
+
+      <div class="mini">
+        Tip: If you can’t see the head, increase <b>Scale</b> and move <b>Z</b> (try negative) or adjust <b>Y</b>.
+        Toggle panel with the button on the right side UI.
+      </div>
+    </div>
+  </div>
+
+  <div id="ui">
+    <div class="row">
+      <button id="btnTalk">🎙️ Talk</button>
+      <button id="btnClear">Clear</button>
+      <button id="btnDebug">Debug</button>
+    </div>
+
+    <div class="status" id="status">Connecting...</div>
+
+    <div class="box">
+      <div class="label">You (STT)</div>
+      <div id="userText"></div>
+    </div>
+
+    <div class="box">
+      <div class="label">Jarvis</div>
+      <div id="jarvisText"></div>
+    </div>
+
+    <div class="hint">
+      Put your model file at: <b>static/head.glb</b><br/>
+      For best mouth movement, your model should have:
+      a jaw bone named <b>Jaw</b> or <b>jaw</b>,
+      or a morph target like <b>mouthOpen</b>.
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.161.0/examples/jsm/"
+    }
+  }
+</script>
+
+<script type="module">
+  import * as THREE from "three";
+  import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+  // --- UI ---
+  const statusEl = document.getElementById("status");
+  const userEl = document.getElementById("userText");
+  const jarvisEl = document.getElementById("jarvisText");
+  const btnTalk = document.getElementById("btnTalk");
+  const btnClear = document.getElementById("btnClear");
+
+  // Debug UI
+  const btnDebug = document.getElementById("btnDebug");
+  const debugPanel = document.getElementById("debugPanel");
+  const btnDebugHide = document.getElementById("btnDebugHide");
+  const btnDebugReset = document.getElementById("btnDebugReset");
+  const btnDebugCenter = document.getElementById("btnDebugCenter");
+
+  const dx = document.getElementById("dx");
+  const dy = document.getElementById("dy");
+  const dz = document.getElementById("dz");
+  const ds = document.getElementById("ds");
+  const dr = document.getElementById("dr");
+
+  const vx = document.getElementById("vx");
+  const vy = document.getElementById("vy");
+  const vz = document.getElementById("vz");
+  const vs = document.getElementById("vs");
+  const vr = document.getElementById("vr");
+
+  // --- Three.js scene ---
+  const view = document.getElementById("view");
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0x0b0f14, 6, 24);
+
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+  camera.position.set(0, 1.2, 4.6);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+  view.appendChild(renderer.domElement);
+
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x223344, 1.2);
+  scene.add(hemi);
+
+  const key = new THREE.DirectionalLight(0xffffff, 1.4);
+  key.position.set(3, 5, 4);
+  scene.add(key);
+
+  // Helpers (debug-friendly, subtle)
+  const grid = new THREE.GridHelper(20, 20);
+  grid.material.opacity = 0.12;
+  grid.material.transparent = true;
+  scene.add(grid);
+
+  const axes = new THREE.AxesHelper(2.5);
+  axes.visible = false; // hidden by default; show when debug panel opened
+  scene.add(axes);
+
+  // subtle ring glow
+  const ringGeo = new THREE.RingGeometry(0.85, 1.05, 64);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0x4de3ff, transparent: true, opacity: 0.0, side: THREE.DoubleSide });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.position.set(0, 0.9, 0.0);
+  ring.rotation.x = Math.PI * 0.5;
+  scene.add(ring);
+
+  // ground for reference
+  const ground = new THREE.Mesh(
+    new THREE.CircleGeometry(6, 64),
+    new THREE.MeshStandardMaterial({ color: 0x070a10, metalness: 0.0, roughness: 1.0 })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.y = -0.2;
+  scene.add(ground);
+
+  // =========================
+  // IMPORTANT: Parent group to move the model safely
+  // =========================
+  const headGroup = new THREE.Group();
+  scene.add(headGroup);
+
+  // We will add gltf.scene as headRoot inside headGroup
+  let headRoot = null;
+  let jawBone = null;
+  let morphMesh = null;
+  let morphIndex = -1;
+
+  // Debug base values (so Reset works)
+  const BASE = {
+    x: 0, y: 0, z: 0,
+    s: 1,
+    r: 0
+  };
+
+  function updateDebugLabels() {
+    vx.textContent = (+dx.value).toFixed(2);
+    vy.textContent = (+dy.value).toFixed(2);
+    vz.textContent = (+dz.value).toFixed(2);
+    vs.textContent = (+ds.value).toFixed(2);
+    vr.textContent = (+dr.value).toFixed(2);
+  }
+
+  function applyDebugTransforms() {
+    headGroup.position.set(+dx.value, +dy.value, +dz.value);
+    headGroup.scale.setScalar(+ds.value);
+    headGroup.rotation.y = +dr.value;
+
+    // Keep ring around head
+    ring.position.set(headGroup.position.x, headGroup.position.y + 0.9, headGroup.position.z);
+
+    updateDebugLabels();
+  }
+
+  // Load model
+  const loader = new GLTFLoader();
+  loader.load("/static/head.glb", (gltf) => {
+    headRoot = gltf.scene;
+
+    // Add to group (IMPORTANT)
+    headGroup.add(headRoot);
+
+    // Center model inside group (so group controls world position)
+    const box = new THREE.Box3().setFromObject(headRoot);
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    headRoot.position.sub(center);
+
+    // Find jaw / morph targets
+    headRoot.traverse((obj) => {
+      if (obj.isBone && (obj.name.toLowerCase() === "jaw" || obj.name.toLowerCase() === "jawbone")) {
+        jawBone = obj;
+      }
+
+      if (obj.isMesh && obj.morphTargetDictionary) {
+        const dict = obj.morphTargetDictionary;
+        const candidates = ["mouthopen", "jawopen", "viseme_aa", "aa"];
+        for (const key of Object.keys(dict)) {
+          const k = key.toLowerCase();
+          if (candidates.includes(k)) {
+            morphMesh = obj;
+            morphIndex = dict[key];
+            break;
+          }
+        }
+      }
+    });
+
+    // Give a safe initial framing (don’t auto-zoom too aggressively)
+    camera.position.set(0, 1.2, 4.6);
+    camera.lookAt(0, 1.0, 0);
+
+    statusEl.textContent = "Ready. Click Talk.";
+
+    // Apply current debug slider values immediately
+    applyDebugTransforms();
+  }, undefined, (err) => {
+    console.error(err);
+    statusEl.textContent = "Failed to load /static/head.glb (check file path).";
+  });
+
+  function resize() {
+    const w = view.clientWidth;
+    const h = view.clientHeight;
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // mouth animation values from server
+  let mouthOpen = 0.0;
+  let glow = 0.0;
+
+  function applyMouth(v) {
+    mouthOpen = v;
+
+    if (morphMesh && morphIndex >= 0) {
+      const inf = morphMesh.morphTargetInfluences;
+      if (inf) inf[morphIndex] = mouthOpen;
+      return;
+    }
+    if (jawBone) {
+      jawBone.rotation.x = -0.35 * mouthOpen;
+      return;
+    }
+  }
+
+  function applyGlow(v) {
+    glow = v;
+    ringMat.opacity = 0.05 + 0.35 * glow;
+  }
+
+  // --- Debug panel behavior ---
+  function setDebugValues(x,y,z,s,r) {
+    dx.value = String(x);
+    dy.value = String(y);
+    dz.value = String(z);
+    ds.value = String(s);
+    dr.value = String(r);
+    applyDebugTransforms();
+  }
+
+  // default values (you can change these if you want)
+  setDebugValues(BASE.x, BASE.y, BASE.z, BASE.s, BASE.r);
+
+  [dx,dy,dz,ds,dr].forEach(el => el.addEventListener("input", applyDebugTransforms));
+
+  btnDebug.onclick = () => {
+    const isOpen = debugPanel.style.display !== "none";
+    debugPanel.style.display = isOpen ? "none" : "block";
+    axes.visible = !isOpen; // show axes only when debugging
+  };
+
+  btnDebugHide.onclick = () => {
+    debugPanel.style.display = "none";
+    axes.visible = false;
+  };
+
+  btnDebugReset.onclick = () => {
+    setDebugValues(BASE.x, BASE.y, BASE.z, BASE.s, BASE.r);
+  };
+
+  btnDebugCenter.onclick = () => {
+    // Center in front of camera
+    // If your model is lost, this brings it back.
+    setDebugValues(0, 0, 0, 1, 0);
+    camera.position.set(0, 1.2, 4.6);
+    camera.lookAt(0, 1.0, 0);
+  };
+
+  // idle animation (now on headGroup, so sliders still work)
+  let t = 0;
+  function animate() {
+    requestAnimationFrame(animate);
+    t += 0.01;
+
+    // Keep slider position as the base, then add tiny bob
+    // (do NOT overwrite slider values — add on top)
+    const baseX = +dx.value, baseY = +dy.value, baseZ = +dz.value;
+
+    headGroup.position.set(baseX, baseY + 0.03 * Math.sin(t * 0.8), baseZ);
+
+    // Add subtle auto rotation on top of slider rotation
+    const baseRotY = +dr.value;
+    headGroup.rotation.y = baseRotY + 0.12 * Math.sin(t * 0.6);
+    headGroup.rotation.x = 0.04 * Math.sin(t * 0.9);
+
+    // Keep ring following head
+    ring.position.set(headGroup.position.x, headGroup.position.y + 0.9, headGroup.position.z);
+
+    // glow pulse
+    ring.rotation.z += 0.01;
+    ringMat.opacity = 0.02 + 0.25 * glow;
+
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  // --- WebSocket ---
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+
+  ws.onopen = () => statusEl.textContent = "Ready. Click Talk.";
+  ws.onclose = () => statusEl.textContent = "Disconnected.";
+  ws.onerror = () => statusEl.textContent = "WebSocket error.";
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+
+    if (msg.type === "status") statusEl.textContent = msg.text;
+    if (msg.type === "user") userEl.textContent = msg.text;
+    if (msg.type === "jarvis") jarvisEl.textContent = msg.text;
+    if (msg.type === "mouth") applyMouth(msg.value);
+    if (msg.type === "glow") applyGlow(msg.value);
+  };
+
+  btnTalk.onclick = () => {
+    if (ws.readyState === 1) {
+      userEl.textContent = "";
+      jarvisEl.textContent = "";
+      ws.send(JSON.stringify({ type: "listen" }));
+    }
+  };
+
+  btnClear.onclick = () => {
+    userEl.textContent = "";
+    jarvisEl.textContent = "";
+    statusEl.textContent = "Ready.";
+    applyMouth(0);
+    applyGlow(0);
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+requests
+sounddevice
+numpy
+vosk

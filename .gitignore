@@ -1,0 +1,33 @@
+# --- AI Models (Large Folders) ---
+model_en/
+model_ja/
+*.bin
+*.onnx
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.venv
+env/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# --- Operating System ---
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# --- IDEs ---
+.vscode/
+.idea/
+
+# --- Audio/Temp ---
+*.wav
+*.mp3
+*.log
