@@ -130,7 +130,7 @@
     </div>
 
     <div class="hint">
-      Put your model file at: <b>static/head.glb</b><br/>
+      Put your model file at: <b>static/head1.glb</b><br/>
       For best mouth movement, your model should have:
       a jaw bone named <b>Jaw</b> or <b>jaw</b>,
       or a morph target like <b>mouthOpen</b>.
@@ -263,7 +263,8 @@
 
   // Load model
   const loader = new GLTFLoader();
-  loader.load("/static/head.glb", (gltf) => {
+  loader.load(`/static/head.glb?v=${Date.now()}`, (gltf) => {
+
     headRoot = gltf.scene;
 
     // Add to group (IMPORTANT)

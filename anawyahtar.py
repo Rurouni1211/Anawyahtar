@@ -258,23 +258,35 @@
 import json
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
 import time
-import asyncio
+import re
+import datetime
+import warnings
 from typing import Optional, Set, Tuple
 
 import numpy as np
 import requests
 import sounddevice as sd
-import pyttsx3
-
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from vosk import Model, KaldiRecognizer
+from googlesearch import search
+
+# =========================
+# WEB SEARCH IMPORT FIX
+# =========================
+try:
+    from duckduckgo_search import DDGS
+except ImportError:
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        pass
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="duckduckgo_search")
 
 # =========================
 # CONFIG
@@ -282,508 +294,396 @@ from vosk import Model, KaldiRecognizer
 MODEL_PATH_EN = "model_en"
 MODEL_PATH_JA = "model_ja"
 SAMPLE_RATE = 16000
+OLLAMA_MODEL = "llama3.1:8b" 
 
-# Your installed Ollama model:
-OLLAMA_MODEL = "llama3.1:8b"
-
-# Prefer Japanese first; fallback to English
-PREFER_JA_FIRST = True
-
-# Weather city
-WEATHER_CITY = "Tokyo"
-
-# =========================
-# FASTAPI
-# =========================
 app = FastAPI()
+if not os.path.exists("static"):
+    os.makedirs("static")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 clients_lock = threading.Lock()
 clients: Set[WebSocket] = set()
 
-# Prevent multiple runs at once (including speaking)
-flow_lock = threading.Lock()
-
-# Serialize TTS so it never overlaps
-tts_lock = threading.Lock()
-
-# Each "Talk" gets an increasing id (helps debugging)
-run_id_lock = threading.Lock()
-run_id_counter = 0
-
-
-def next_run_id() -> int:
-    global run_id_counter
-    with run_id_lock:
-        run_id_counter += 1
-        return run_id_counter
-
-
-@app.get("/.well-known/appspecific/com.chrome.devtools.json")
-def chrome_devtools_file():
-    return Response(content="{}", media_type="application/json")
-
-
-@app.get("/", response_class=HTMLResponse)
-def root():
-    with open("static/index.html", "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read())
-
-
 # =========================
-# WEATHER (FREE) - Open-Meteo
+# WEB SEARCH & WEATHER
 # =========================
+WEATHER_CITY = "KOBE"
+
+
+def search_web(query: str) -> str:
+    print(f"DEBUG: Google Searching for: {query}")
+    try:
+        context = "Here is the latest news from Google:\n"
+        results = search(f"{query} latest news", num_results=3, advanced=True)
+        
+        count = 0
+        for res in results:
+            count += 1
+            context += f"{count}. {res.title}: {res.description}\n"
+            
+        if count == 0: return ""
+        return context
+    except Exception as e:
+        print(f"Search Error: {e}")
+        return ""
+
 def geocode_city(city: str) -> tuple[float, float, str]:
     url = "https://geocoding-api.open-meteo.com/v1/search"
-    r = requests.get(
-        url,
-        params={"name": city, "count": 1, "language": "en", "format": "json"},
-        timeout=15,
-    )
+    r = requests.get(url, params={"name": city, "count": 1, "language": "en", "format": "json"}, timeout=15)
     r.raise_for_status()
     data = r.json()
     results = data.get("results") or []
-    if not results:
-        raise RuntimeError(f"City not found: {city}")
-    lat = float(results[0]["latitude"])
-    lon = float(results[0]["longitude"])
-    name = results[0].get("name", city)
-    country = results[0].get("country", "")
-    display = f"{name}{', ' + country if country else ''}"
-    return lat, lon, display
-
+    if not results: raise RuntimeError(f"City not found: {city}")
+    return float(results[0]["latitude"]), float(results[0]["longitude"]), f"{results[0].get('name')}, {results[0].get('country','')}"
 
 def get_today_weather(city: str = WEATHER_CITY) -> str:
     lat, lon, display = geocode_city(city)
     url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "current_weather": True,
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-        "timezone": "auto",
-    }
+    params = {"latitude": lat, "longitude": lon, "current_weather": True, "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max", "timezone": "auto"}
     r = requests.get(url, params=params, timeout=15)
     r.raise_for_status()
     data = r.json()
-
     cw = data.get("current_weather") or {}
     daily = data.get("daily") or {}
-
-    temp_now = cw.get("temperature")
-    wind = cw.get("windspeed")
-    tmax = (daily.get("temperature_2m_max") or [None])[0]
-    tmin = (daily.get("temperature_2m_min") or [None])[0]
-    pop = (daily.get("precipitation_probability_max") or [None])[0]
-
     parts = [f"Today's weather in {display}:"]
-    if temp_now is not None:
-        parts.append(f"now {temp_now}°C")
-    if tmin is not None and tmax is not None:
-        parts.append(f"min {tmin}°C / max {tmax}°C")
-    if pop is not None:
-        parts.append(f"rain chance {pop}%")
-    if wind is not None:
-        parts.append(f"wind {wind} km/h")
-
+    if cw.get("temperature") is not None: parts.append(f"now {cw['temperature']}°C")
+    if daily.get("temperature_2m_max"): parts.append(f"max {daily['temperature_2m_max'][0]}°C")
+    if daily.get("precipitation_probability_max"): parts.append(f"rain chance {daily['precipitation_probability_max'][0]}%")
     return ". ".join(parts) + "."
-
 
 # =========================
 # AUDIO INPUT
 # =========================
 audio_q: "queue.Queue[bytes]" = queue.Queue()
 
-
 def audio_callback(indata, frames, t, status):
-    if status:
-        print(status, file=sys.stderr)
+    if status: print(status, file=sys.stderr)
     audio_q.put(bytes(indata))
 
-
-def record_until_silence(
-    max_seconds=8,
-    silence_seconds=1.0,
-    silence_threshold=0.008,
-    stop_event: Optional[threading.Event] = None,
-) -> bytes:
+def record_until_silence(max_seconds=8, silence_seconds=1.0, silence_threshold=0.008, stop_event: Optional[threading.Event] = None) -> bytes:
     chunks = []
     silent_for = 0.0
     block_dur = 0.1
-
-    with sd.RawInputStream(
-        samplerate=SAMPLE_RATE,
-        blocksize=int(SAMPLE_RATE * block_dur),
-        dtype="int16",
-        channels=1,
-        callback=audio_callback,
-    ):
+    # Note: Use device=1 (or your mic ID) if needed. None = Default.
+    with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=int(SAMPLE_RATE * block_dur), dtype="int16", channels=1, callback=audio_callback, device=None):
         elapsed = 0.0
         while elapsed < max_seconds:
-            if stop_event and stop_event.is_set():
-                break
-
+            if stop_event and stop_event.is_set(): break
+            
+            # Get raw audio bytes
             data = audio_q.get()
             chunks.append(data)
 
+            # Convert to float for analysis
             samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+            # --- FIX: BOOST VOLUME (SENSITIVITY) ---
+            # Multiply by 2.5 to make the silence detector more sensitive
+            samples = samples * 2.5 
+            # ---------------------------------------
+
+            # Calculate loudness (RMS)
             rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
 
             if rms < silence_threshold:
                 silent_for += block_dur
-                if silent_for >= silence_seconds and elapsed > 0.8:
-                    break
+                if silent_for >= silence_seconds and elapsed > 0.8: break
             else:
                 silent_for = 0.0
-
+            
             elapsed += block_dur
 
     return b"".join(chunks)
 
-
 # =========================
-# STT (VOSK)
+# STT (DUAL LANGUAGE)
 # =========================
 def load_vosk_model(path: str) -> Model:
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"Vosk model folder not found: '{path}'")
+    if not os.path.isdir(path): raise FileNotFoundError(f"Vosk model folder not found: '{path}'")
     return Model(path)
-
 
 vosk_model_en = load_vosk_model(MODEL_PATH_EN)
 vosk_model_ja = load_vosk_model(MODEL_PATH_JA)
-
 
 def stt_with_model(audio_bytes: bytes, model: Model) -> str:
     rec = KaldiRecognizer(model, SAMPLE_RATE)
     rec.SetWords(False)
     rec.AcceptWaveform(audio_bytes)
-    result = json.loads(rec.FinalResult())
-    return (result.get("text") or "").strip()
-
+    return (json.loads(rec.FinalResult()).get("text") or "").strip()
 
 def stt_multilang(audio_bytes: bytes) -> Tuple[str, str]:
-    if PREFER_JA_FIRST:
-        t_ja = stt_with_model(audio_bytes, vosk_model_ja)
-        if t_ja:
-            return t_ja, "ja"
-        t_en = stt_with_model(audio_bytes, vosk_model_en)
-        return t_en, ("en" if t_en else "")
-    else:
-        t_en = stt_with_model(audio_bytes, vosk_model_en)
-        if t_en:
-            return t_en, "en"
-        t_ja = stt_with_model(audio_bytes, vosk_model_ja)
-        return t_ja, ("ja" if t_ja else "")
-
+    text_en = stt_with_model(audio_bytes, vosk_model_en)
+    text_ja = stt_with_model(audio_bytes, vosk_model_ja)
+    
+    if text_en and not text_ja: return text_en, "en"
+    if text_ja and not text_en: return text_ja, "ja"
+    if len(text_en) > len(text_ja): return text_en, "en"
+    elif len(text_ja) > 0: return text_ja, "ja"
+    return "", ""
 
 # =========================
-# OLLAMA (LLM)
+# SMART FIXER (NEW)
 # =========================
-def ask_ollama(user_text: str, reply_lang: str = "auto") -> str:
-    base = "http://localhost:11434"
-
-    if reply_lang == "ja":
-        system_msg = (
-            "あなたはJarvisです。短く丁寧に答えてください。"
-            "ユーザーの入力が意味不明・途中・誤認識っぽい場合は、丁寧にもう一度言ってもらうように聞き返してください。"
-        )
-    elif reply_lang == "en":
-        system_msg = (
-            "You are Jarvis. Keep answers short and helpful. "
-            "If the user's input looks like a transcription error or is too unclear, politely ask them to repeat."
-        )
-    else:
-        system_msg = (
-            "You are Jarvis. Reply in the same language as the user. "
-            "Keep answers short. If unclear, ask them to repeat."
-        )
-
-    # sanity check (Ollama must respond)
-    tags = requests.get(f"{base}/api/tags", timeout=5)
-    tags.raise_for_status()
-
-    chat_url = f"{base}/api/chat"
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_text},
-        ],
-        "stream": False,
+def fix_speech_errors(text: str) -> str:
+    """Auto-corrects common mistakes from the small model."""
+    t = text.lower()
+    corrections = {
+        "open rome": "open chrome",
+        "open crow": "open chrome",
+        "open room": "open chrome",
+        "chrome road": "chrome",
+        "net flix": "netflix",
+        "netflicks": "netflix",
+        "net flicks": "netflix",
+        "affleck": "netflix",
+        "visual studio": "vscode",
+        "open code": "open vscode",
+        "open the code": "open vscode",
+        "weather like": "weather",
+        "whether": "weather"
     }
-
-    r = requests.post(chat_url, json=payload, timeout=120)
-    r.raise_for_status()
-    data = r.json()
-    return (data.get("message", {}).get("content") or "").strip()
-
+    for wrong, right in corrections.items():
+        if wrong in t:
+            t = t.replace(wrong, right)
+            print(f"DEBUG FIX: Replaced '{wrong}' with '{right}'")
+    return t
 
 # =========================
-# WINDOWS TTS (pyttsx3) - OFFLINE + RELIABLE
+# LLM (OLLAMA + CONTEXT)
 # =========================
-_tts_engine = None
-_tts_engine_lock = threading.Lock()
+def ask_ollama(user_text: str, reply_lang: str = "auto", context: str = "") -> str:
+    base = "http://localhost:11434"
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    
+    if reply_lang == "ja": 
+        system_msg = f"現在の日付は{today_str}です。あなたはJarvisです。検索結果に基づいて、最新の情報を短く答えてください。"
+    else: 
+        system_msg = f"Today's date is {today_str}. You are Jarvis. Answer strictly based on the search context provided. Do not use outdated training data."
 
+    if context:
+        system_msg += f"\n\nSEARCH CONTEXT:\n{context}\n\nINSTRUCTION: Ignore your internal knowledge if it conflicts with the context."
 
-def _get_tts_engine():
-    global _tts_engine
-    with _tts_engine_lock:
-        if _tts_engine is None:
-            eng = pyttsx3.init()
-            eng.setProperty("rate", 180)  # tweak if you want
-            _tts_engine = eng
-        return _tts_engine
+    try:
+        chat_url = f"{base}/api/chat"
+        payload = {"model": OLLAMA_MODEL, "messages": [{"role": "system", "content": system_msg}, {"role": "user", "content": user_text}], "stream": False}
+        r = requests.post(chat_url, json=payload, timeout=60)
+        if r.status_code == 200: return (r.json().get("message", {}).get("content") or "").strip()
+        
+        gen_url = f"{base}/api/generate"
+        payload = {"model": OLLAMA_MODEL, "prompt": f"{system_msg}\n\nUser: {user_text}\nJarvis:", "stream": False}
+        r = requests.post(gen_url, json=payload, timeout=60)
+        r.raise_for_status()
+        return (r.json().get("response") or "").strip()
+    except Exception as e:
+        print(f"Ollama Error: {e}")
+        return "I am having trouble accessing my brain right now."
 
+# =========================
+# TTS (SAFE)
+# =========================
+def speak_windows(text: str):
+    ps = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$enVoice = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'en-*' } | Select-Object -First 1
+if ($enVoice) { $s.SelectVoice($enVoice.VoiceInfo.Name) }
+$s.Rate = 0
+$s.Speak([Console]::In.ReadToEnd())
+"""
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], input=text.encode("utf-8"), check=False)
+
+def speak_windows_ja(text: str):
+    ps = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female, [System.Speech.Synthesis.VoiceAge]::Adult, 0, (New-Object System.Globalization.CultureInfo("ja-JP"))) } catch {}
+$s.Rate = 0
+$s.Speak([Console]::In.ReadToEnd())
+"""
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], input=text.encode("utf-8"), check=False)
 
 def speak(text: str, lang: str):
-    """
-    Speaks EXACTLY the same text you show in UI (jarvis_text).
-    No PowerShell quoting issues anymore.
-    """
-    if not text:
-        return
-
-    clean = " ".join(str(text).split())
-
-    with tts_lock:
-        eng = _get_tts_engine()
-
-        # Best-effort Japanese voice pick (only if available on your Windows)
-        if lang == "ja":
-            try:
-                voices = eng.getProperty("voices") or []
-                for v in voices:
-                    name = (getattr(v, "name", "") or "").lower()
-                    vid = (getattr(v, "id", "") or "").lower()
-                    if "japan" in name or "ja-jp" in vid or "japanese" in name:
-                        eng.setProperty("voice", v.id)
-                        break
-            except Exception:
-                pass
-
-        eng.say(clean)
-        eng.runAndWait()
-
+    if lang == "ja": speak_windows_ja(text)
+    else: speak_windows(text)
 
 # =========================
-# AUTOMATION (STRICT)
+# AUTOMATION & LOGIC
 # =========================
-def normalize_text(s: str) -> str:
-    s = (s or "").lower().strip()
-    s = re.sub(r"\s+", " ", s)
-    return s
+def run_automation(command: str) -> tuple[str, str]:
+    c = command.lower().strip()
+    print(f"DEBUG AUTOMATION: Checking -> '{c}'")
 
-
-def run_automation(command: str) -> str:
-    c = normalize_text(command)
-
-    netflix_cmds = {"netflix", "open netflix", "launch netflix", "start netflix"}
-    chrome_cmds = {"chrome", "open chrome", "launch chrome", "start chrome"}
-    vscode_cmds = {"vscode", "open vscode", "open visual studio code", "code"}
-
-    if c in netflix_cmds or command.strip() in ("ネトフリ開いて", "ネットフリックス開いて", "ネットフリックスを開いて"):
-        os.system(r"start shell:AppsFolder\4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App")
-        return "Opening Netflix app."
-
-    if c in chrome_cmds:
+    if "open chrome" in c or c == "chrome":
         os.system("start chrome")
-        return "Opening Chrome."
+        return "Opening Chrome.", ""
 
-    if c in vscode_cmds:
+    if "open vscode" in c or c == "vscode":
         os.system("code")
-        return "Opening VS Code."
+        return "Opening VS Code.", ""
 
-    # Weather
-    if c in ("weather", "today weather") or "天気" in command or "今日の天気" in command:
-        try:
-            return get_today_weather()
-        except Exception:
-            return "Sorry, I couldn't fetch the weather."
+    # NETFLIX FIX (Indentation Corrected)
+    if "open netflix" in c or c == "netflix" or "net flix" in c or "netflicks" in c or "net flicks" in c or "flicks" in c:
+        os.system(r"start shell:AppsFolder\4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App")
+        return "Opening Netflix app.", ""
 
-    # Shell run (must start with run )
-    if c.startswith("run "):
-        shell_cmd = command[4:].strip()
-        if not shell_cmd:
-            return "What should I run?"
-        try:
-            out = subprocess.check_output(shell_cmd, shell=True, stderr=subprocess.STDOUT, text=True)
-            out = (out or "").strip()
-            return f"Done. Output: {out[:200]}" if out else "Done."
-        except Exception:
-            return "Command failed."
+    if "weather" in c or "today weather" in c or "天気" in command:
+        try: return get_today_weather(), ""
+        except: return "I couldn't get the weather.", ""
 
-    return ""  # IMPORTANT: fall back to LLM
+    # SEARCH TRIGGERS
+    triggers = ["search", "news", "google", "find", "latest", "what is", "who is", "match", "score"]
+    
+    if any(t in c for t in triggers) or "manchester" in c or "united" in c or "liverpool" in c:
+        clean_query = c
+        for t in triggers: clean_query = clean_query.replace(t, "").strip()
+        if len(clean_query) < 2: clean_query = c
+        return "", search_web(clean_query)
 
+    return "", ""
 
 # =========================
-# UNCLEAR / TOO SHORT FILTER
-# =========================
-def is_unclear(text: str) -> bool:
-    t = (text or "").strip()
-    if not t:
-        return True
-    if len(t) <= 2:
-        return True
-    words = t.split()
-    if len(words) <= 2 and t.lower() not in {"chrome", "netflix", "vscode", "weather"}:
-        return True
-    return False
-
-
-def unclear_reply(lang: str) -> str:
-    return "すみません、もう一度言ってください。" if lang == "ja" else "Sorry, I didn’t catch that. Can you say it again?"
-
-
-# =========================
-# WS BROADCAST
+# ANIMATION
 # =========================
 async def ws_broadcast(payload: dict):
     msg = json.dumps(payload, ensure_ascii=False)
-    dead = []
-    with clients_lock:
-        targets = list(clients)
+    with clients_lock: targets = list(clients)
     for ws in targets:
-        try:
-            await ws.send_text(msg)
-        except Exception:
-            dead.append(ws)
-    if dead:
-        with clients_lock:
-            for ws in dead:
-                clients.discard(ws)
+        try: await ws.send_text(msg)
+        except: 
+            with clients_lock: clients.discard(ws)
 
-
-# =========================
-# TALKING ANIMATION
-# =========================
-def estimate_speech_seconds(text: str) -> float:
-    n = len(text or "")
-    return max(1.2, min(10.0, n / 12.0))
-
-
-async def animate_talking(run_id: int, text: str):
-    duration = estimate_speech_seconds(text)
+async def animate_talking(text: str):
+    duration = max(1.2, min(12.0, len(text) / 10.0))
     start = time.time()
-
-    while True:
-        elapsed = time.time() - start
-        if elapsed >= duration:
-            break
-
-        phase = elapsed * 8.0
-        mouth = 0.25 + 0.55 * (0.5 + 0.5 * float(np.sin(phase)))
-        await ws_broadcast({"type": "mouth", "runId": run_id, "value": float(mouth)})
-        await ws_broadcast({"type": "glow", "runId": run_id, "value": 1.0})
-        await asyncio.sleep(0.05)
-
+    while (time.time() - start) < duration:
+        phase = (time.time() - start) * 8.0
+        mouth = 0.25 + 0.55 * (0.5 + 0.5 * np.sin(phase))
+        await ws_broadcast({"type": "mouth", "value": float(mouth)})
+        await ws_broadcast({"type": "glow", "value": 1.0})
+        time.sleep(0.05)
     for _ in range(5):
-        await ws_broadcast({"type": "mouth", "runId": run_id, "value": 0.0})
-        await ws_broadcast({"type": "glow", "runId": run_id, "value": 0.0})
-        await asyncio.sleep(0.03)
-
+        await ws_broadcast({"type": "mouth", "value": 0.0})
+        await ws_broadcast({"type": "glow", "value": 0.0})
+        time.sleep(0.03)
 
 # =========================
-# MAIN JARVIS FLOW (ONE SHOT)
+# MAIN FLOW
 # =========================
-def jarvis_one_shot(stop_event: threading.Event) -> Tuple[str, str, str]:
-    audio = record_until_silence(stop_event=stop_event)
-    text, lang = stt_multilang(audio)
+flow_lock = threading.Lock()
 
-    if not text:
-        return "", "", ""
+def jarvis_one_shot(stop_event: threading.Event, text_input: str = None) -> Tuple[str, str, str]:
+    if text_input:
+        text = text_input
+        lang = "ja" if re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]', text) else "en"
+    else:
+        audio = record_until_silence(stop_event=stop_event)
+        text, lang = stt_multilang(audio)
+    
+    if not text: return "", "", ""
 
-    # automation first
-    auto = run_automation(text)
-    if auto:
-        return text, (lang or "en"), auto
+    # 1. APPLY FIXES
+    text = fix_speech_errors(text)
+    
+    # 2. AUTOMATION
+    auto_reply, search_context = run_automation(text)
+    if auto_reply: return text, lang or "en", auto_reply
 
-    # if unclear, ask repeat (NO LLM)
-    if is_unclear(text):
-        return text, (lang or "en"), unclear_reply(lang or "en")
-
-    # LLM
+    # 3. LLM
     reply_lang = "ja" if lang == "ja" else "en" if lang == "en" else "auto"
-    try:
-        response = ask_ollama(text, reply_lang=reply_lang)
-        if not response:
-            response = unclear_reply(lang or "en")
-    except Exception:
-        response = "Ollama is not available right now." if (lang or "en") != "ja" else "今はAIに接続できません。"
+    response = ask_ollama(text, reply_lang=reply_lang, context=search_context) or "Sorry, I couldn't generate a response."
+    
+    return text, lang or "en", response
 
-    return text, (lang or "en"), response
+@app.get("/", response_class=HTMLResponse)
+def root():
+    with open("static/index.html", "r", encoding="utf-8") as f: return HTMLResponse(f.read())
 
-
-# =========================
-# WEBSOCKET
-# =========================
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
-    with clients_lock:
-        clients.add(ws)
-
+    with clients_lock: clients.add(ws)
     try:
         while True:
             data = await ws.receive_text()
             msg = json.loads(data)
-
-            if msg.get("type") != "listen":
-                continue
-
-            # block if already running (including speaking)
-            if not flow_lock.acquire(blocking=False):
-                await ws.send_text(json.dumps({"type": "status", "text": "Busy..."}))
-                continue
-
-            run_id = next_run_id()
-            await ws_broadcast({"type": "status", "text": "Listening...", "runId": run_id})
-
-            stop_event = threading.Event()
-            result = {"user_text": "", "lang": "", "jarvis_text": ""}
-
-            def worker():
-                try:
-                    u, lg, j = jarvis_one_shot(stop_event)
-                    result["user_text"] = u
-                    result["lang"] = lg
-                    result["jarvis_text"] = j
-                finally:
-                    stop_event.set()
-
-            th = threading.Thread(target=worker, daemon=True)
-            th.start()
-
-            # wait for worker
-            while not stop_event.is_set():
-                await asyncio.sleep(0.1)
-
-            if not result["user_text"]:
-                await ws_broadcast({"type": "status", "text": "Heard nothing.", "runId": run_id})
+            
+            # --- TEXT INPUT ---
+            if msg.get("type") == "text":
+                if not flow_lock.acquire(blocking=False):
+                    await ws.send_text(json.dumps({"type": "status", "text": "Busy..."}))
+                    continue
+                
+                user_input = msg.get("text")
+                await ws_broadcast({"type": "status", "text": "Thinking..."})
+                
+                res_holder = {}
+                th = threading.Thread(target=lambda: res_holder.update(zip(["u","l","j"], jarvis_one_shot(threading.Event(), text_input=user_input))))
+                th.start()
+                while th.is_alive():
+                    await ws_broadcast({"type": "status", "text": "Thinking..."})
+                    time.sleep(0.1)
+                
+                u, l, j = res_holder.get("u"), res_holder.get("l"), res_holder.get("j")
+                
+                if u:
+                    await ws_broadcast({"type": "user", "lang": l, "text": u})
+                    await ws_broadcast({"type": "jarvis", "lang": l, "text": j})
+                    
+                    tts_done = threading.Event()
+                    def tts_wrapper():
+                        is_ja = bool(re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]', j))
+                        speak(j, "ja" if is_ja else "en")
+                        tts_done.set()
+                    threading.Thread(target=tts_wrapper, daemon=True).start()
+                    
+                    await animate_talking(j)
+                    while not tts_done.is_set(): time.sleep(0.05)
+                
                 flow_lock.release()
-                continue
+                await ws_broadcast({"type": "status", "text": "Ready."})
 
-            # send UI text (THIS is the exact text we will speak)
-            await ws_broadcast({"type": "user", "lang": result["lang"], "text": result["user_text"], "runId": run_id})
-            await ws_broadcast({"type": "jarvis", "lang": result["lang"], "text": result["jarvis_text"], "runId": run_id})
-            await ws_broadcast({"type": "status", "text": "Speaking...", "runId": run_id})
+            # --- AUDIO INPUT ---
+            elif msg.get("type") == "listen":
+                if not flow_lock.acquire(blocking=False):
+                    await ws.send_text(json.dumps({"type": "status", "text": "Busy..."}))
+                    continue
+                
+                stop_event = threading.Event()
+                await ws_broadcast({"type": "status", "text": "Listening..."})
+                res = {"u": "", "l": "", "j": ""}
+                
+                def worker():
+                    try:
+                        u, l, j = jarvis_one_shot(stop_event)
+                        res["u"], res["l"], res["j"] = u, l, j
+                    finally: stop_event.set()
+                
+                threading.Thread(target=worker, daemon=True).start()
+                while not stop_event.is_set():
+                    await ws_broadcast({"type": "status", "text": "Processing..."})
+                    time.sleep(0.2)
+                flow_lock.release()
 
-            # Speak + animate concurrently
-            speak_task = asyncio.to_thread(speak, result["jarvis_text"], result["lang"])
-            anim_task = animate_talking(run_id, result["jarvis_text"])
+                if not res["u"]:
+                    await ws_broadcast({"type": "status", "text": "Heard nothing."})
+                    continue
 
-            await asyncio.gather(speak_task, anim_task)
+                await ws_broadcast({"type": "user", "lang": res["l"], "text": res["u"]})
+                await ws_broadcast({"type": "jarvis", "lang": res["l"], "text": res["j"]})
+                await ws_broadcast({"type": "status", "text": "Speaking..."})
 
-            await ws_broadcast({"type": "status", "text": "Ready.", "runId": run_id})
-            flow_lock.release()
+                tts_done = threading.Event()
+                def tts_worker():
+                    try:
+                        is_ja = bool(re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]', res["j"]))
+                        speak(res["j"], "ja" if is_ja else "en")
+                    finally: tts_done.set()
+                
+                threading.Thread(target=tts_worker, daemon=True).start()
+                await animate_talking(res["j"])
+                while not tts_done.is_set(): time.sleep(0.05)
+                await ws_broadcast({"type": "status", "text": "Ready."})
 
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect: pass
     finally:
-        with clients_lock:
-            clients.discard(ws)
-        if flow_lock.locked():
-            try:
-                flow_lock.release()
-            except Exception:
-                pass
+        with clients_lock: clients.discard(ws)
